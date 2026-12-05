@@ -64,7 +64,7 @@ public enum MDXScanner {
                                          lines: index...tag.end, closingLine: nil, source: source))
                     index = tag.end + 1; continue
                 }
-                if let closer = closingLine(for: tag.name, in: lines, after: tag.end, budget: &lookaheadBytes) {
+                if let closer = closingLine(for: tag.name, in: lines, after: tag.end, budget: &lookaheadBytes, claimedClosers: closers) {
                     nodes.append(MDXNode(kind: .jsxBlock, name: tag.name, attributes: tag.attributes,
                                          lines: index...tag.end, closingLine: closer, source: source))
                     closers.insert(closer)
@@ -184,7 +184,7 @@ public enum MDXScanner {
     }
 
     /// The matching `</name>` line, counting nested same-name containers; skips fenced code.
-    private static func closingLine(for name: String, in lines: [String], after start: Int, budget: inout Int) -> Int? {
+    private static func closingLine(for name: String, in lines: [String], after start: Int, budget: inout Int, claimedClosers: Set<Int>) -> Int? {
         var depth = 1
         var fence: String?
         let opener = "<\(name)"
@@ -198,11 +198,11 @@ public enum MDXScanner {
                 continue
             }
             if let marker = fenceMarker(trimmed) { fence = marker; continue }
-            if trimmed == closer {
+            if trimmed == closer, !claimedClosers.contains(index) {
                 depth -= 1
                 if depth == 0 { return index }
             } else if trimmed.hasPrefix(opener), !trimmed.hasSuffix("/>"),
-                      trimmed.dropFirst(openerLength).first.map({ $0 == " " || $0 == ">" }) ?? true {
+                      trimmed.dropFirst(openerLength).first.map({ $0.isWhitespace || $0 == ">" }) ?? true {
                 depth += 1
             }
         }

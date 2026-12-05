@@ -2,6 +2,24 @@
 
 All notable changes to Typeset.md. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.1.1] - 2026-12-05
+
+Reliability and responsiveness fixes for live reload, source editing, MDX, and large documents.
+
+### Fixed
+
+- MDX documents with tab-attributed nested components no longer crash the reader or Quick Look.
+- Live reload now stays accurate when an edit changes the first line of a block (such as setext headings or list continuations) and clears rapid change pulses cleanly.
+- Source edit mode: <kbd>⌘E</kbd> preview on New from Clipboard documents now preserves Save As prompts on close or navigation, "Keep Mine" conflict choices persist across further edits, and Light/Dark switches restyle inline code backgrounds.
+- Task checkboxes inside blockquotes and nested list markers now toggle on click.
+- Native <kbd>⌘G</kbd> / <kbd>⇧⌘G</kbd> find now initializes reliably on the first search in a fresh window, and unreadable external file writes surface an error instead of failing silently.
+- Fixed a background timer leak when closing or leaving a window mid-reload animation.
+
+### Changed
+
+- Saving and toggling checkboxes parse off the main thread, change markers clip to the visible viewport, vertical window resizes skip redundant attachment updates, and queued code-highlight or diagram work cancels on rapid scrolling or file switches.
+- Faster UTF-8 line splitting during incremental live reload.
+
 ## [1.1.0] - 2026-11-24
 
 Diagrams and math, drawn right on your Mac with no network access.
@@ -34,5 +52,6 @@ First public release. Free, open source under AGPL-3.0, signed and notarized.
 - New from Clipboard opens whatever Markdown you copied.
 - No account, no analytics, no network access.
 
+[1.1.1]: https://github.com/deeflect/typeset/releases/tag/v1.1.1
 [1.1.0]: https://github.com/deeflect/typeset/releases/tag/v1.1.0
 [1.0.1]: https://github.com/deeflect/typeset/releases/tag/v1.0.1

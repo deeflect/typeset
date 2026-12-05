@@ -84,11 +84,14 @@ extension MarkdownParser {
         let prefixBoundaryLine = commonPrefixLines
         let suffixBoundaryLine = oldBodyLines.count - commonSuffixLines
 
-        // j: last block that starts at or before the first changed line —
-        // everything before it is untouched; it (and everything after) is
-        // a *candidate* for re-derivation.
-        guard let j = lastIndex(of: oldBodyBlocks, withStartLineLessThanOrEqualTo: prefixBoundaryLine) else {
+        // j: last block that starts strictly before the first changed line (when
+        // one exists), because mutating a block's first line can merge it into
+        // the preceding block (e.g. setext `===` underline or list continuation).
+        guard var j = lastIndex(of: oldBodyBlocks, withStartLineLessThanOrEqualTo: prefixBoundaryLine) else {
             return parse(newText)
+        }
+        if j > 0 && oldBodyBlocks[j].startLine == prefixBoundaryLine {
+            j -= 1
         }
         let reparseStartLine = oldBodyBlocks[j].startLine
 

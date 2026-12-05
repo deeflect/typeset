@@ -112,6 +112,14 @@ final class DocumentOpener {
     func openClipboard(_ pasteboard: NSPasteboard = .general) {
         guard let text = pasteboard.string(forType: .string),
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { NSSound.beep(); return }
+        do {
+            open(try createClipboardDocument(text: text))
+        } catch {
+            NSSound.beep()
+        }
+    }
+
+    func createClipboardDocument(text: String) throws -> URL {
         let base = "Clipboard \(Self.clipboardDateFormatter.string(from: Date()))"
         let folder = FileManager.default.temporaryDirectory
         var url = folder.appendingPathComponent(base + ".md")
@@ -120,13 +128,9 @@ final class DocumentOpener {
             url = folder.appendingPathComponent("\(base) \(copy).md")
             copy += 1
         }
-        do {
-            try Data(text.utf8).write(to: url, options: .withoutOverwriting)
-            untitledURLs.insert(url.standardizedFileURL)
-            open(url)
-        } catch {
-            NSSound.beep()
-        }
+        try Data(text.utf8).write(to: url, options: .withoutOverwriting)
+        untitledURLs.insert(url.standardizedFileURL)
+        return url
     }
 
     /// File ▸ Open… (⌘O) and the empty-state Open… button.

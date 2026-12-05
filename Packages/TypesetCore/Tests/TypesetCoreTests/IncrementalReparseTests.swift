@@ -187,9 +187,13 @@ struct IncrementalReparseTests {
             var lines = base.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
             guard !lines.isEmpty else { continue }
             let editIndex = Int.random(in: 0..<lines.count, using: &generator)
-            let mutation = ["EDITED", "", "  indented continuation", "### interrupting heading"]
+            let mutation = ["EDITED", "", "  indented continuation", "### interrupting heading", "===", "---"]
                 .randomElement(using: &generator)!
-            lines[editIndex] = lines[editIndex] + " " + mutation
+            if mutation == "===" || mutation == "---" || mutation == "  indented continuation" {
+                lines[editIndex] = mutation
+            } else {
+                lines[editIndex] = lines[editIndex] + " " + mutation
+            }
             let mutated = lines.joined(separator: "\n")
 
             let oldBlocks = MarkdownParser.parse(base)
@@ -214,6 +218,20 @@ struct IncrementalReparseTests {
                 actual.map(\.id) == expected.map(\.id),
                 "trial \(trial) editIndex=\(editIndex) mutation=\(mutation.debugDescription) editedLine=\(lines[editIndex].debugDescription)"
             )
+        }
+    }
+
+    @Test func firstLineBlockMutationsMatchFullParse() {
+        let cases: [(String, String)] = [
+            ("A\n# H", "A\n==="),
+            ("- a\n\nfoo", "- a\n\n  foo"),
+            ("Intro\n\nPara\n# Next", "Intro\n\nPara\n---"),
+        ]
+        for (old, new) in cases {
+            let oldBlocks = MarkdownParser.parse(old)
+            let actual = MarkdownParser.reparseIncremental(oldText: old, newText: new, oldBlocks: oldBlocks)
+            let expected = MarkdownParser.parse(new)
+            #expect(actual == expected, "mismatch for \(old.debugDescription) -> \(new.debugDescription)")
         }
     }
 }

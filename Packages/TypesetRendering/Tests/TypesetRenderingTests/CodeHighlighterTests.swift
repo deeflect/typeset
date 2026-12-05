@@ -30,4 +30,15 @@ final class CodeHighlighterTests: XCTestCase {
         let native = await CodeHighlighter.shared.highlightedNative(code: code, language: "swift", isDark: false)
         XCTAssertNil(native)
     }
+
+    func testCancelledHighlightReturnsNilWithoutCaching() async {
+        let unique = "let cancelledUnique_\(UUID().uuidString.replacingOccurrences(of: "-", with: "_")) = 1"
+        let wasNil = await Task { () -> Bool in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await CodeHighlighter.shared.highlightedNative(code: unique, language: "swift", isDark: false) == nil
+        }.value
+        XCTAssertTrue(wasNil)
+        let fresh = await CodeHighlighter.shared.highlightedNative(code: unique, language: "swift", isDark: false)
+        XCTAssertEqual(fresh?.string, unique)
+    }
 }

@@ -1,16 +1,18 @@
 import AppKit
 import ImageIO
 
+/// Lock-guarded cancellation flag shared by serial-queue async loaders.
+final class TaskCancellationFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+    var isStopped: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
+    func stop() { lock.lock(); stopped = true; lock.unlock() }
+}
+
 /// URL-backed, local-only thumbnails shared by the reader and rich export.
 enum NativeMarkdownImages {
     struct Decoded: @unchecked Sendable { let image: NSImage?; let png: Data? }
     private final class Cached: NSObject { let image: NSImage; let png: Data?; init(image: NSImage, png: Data?) { self.image = image; self.png = png } }
-    private final class Cancellation: @unchecked Sendable {
-        private let lock = NSLock()
-        private var stopped = false
-        var isStopped: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
-        func stop() { lock.lock(); stopped = true; lock.unlock() }
-    }
     nonisolated(unsafe) private static let cache: NSCache<NSString, Cached> = {
         let cache = NSCache<NSString, Cached>()
         cache.totalCostLimit = 48 * 1024 * 1024
@@ -20,7 +22,7 @@ enum NativeMarkdownImages {
 
     static func load(_ url: URL) async -> Decoded {
         guard url.isFileURL else { return Decoded(image: nil, png: nil) }
-        let cancellation = Cancellation()
+        let cancellation = TaskCancellationFlag()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 queue.async {

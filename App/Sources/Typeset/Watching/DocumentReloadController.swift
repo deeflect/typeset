@@ -43,7 +43,7 @@ final class DocumentReloadController {
     /// rather than the reading view.
     private(set) var isEditing = false
     /// The editor's live buffer contents. Bound two-way to the `NSTextView`
-    /// wrapper; starts each edit session as a copy of `lastText`.
+    /// wrapper; starts each edit session as a copy of `savedText`.
     var editedText: String = ""
     /// Clean / dirty / conflict-pending, per `EditConflictMachine` (PLAN
     /// §4). Drives both the dirty-dot (`window.isDocumentEdited`) and the
@@ -57,7 +57,7 @@ final class DocumentReloadController {
     /// small `NSViewRepresentable` accessor, so dirty state can drive the
     /// standard `isDocumentEdited` title-bar dot.
     weak var window: NSWindow? {
-        didSet { window?.isDocumentEdited = conflictState != .clean }
+        didSet { window?.isDocumentEdited = hasUnsavedEdits }
     }
 
     /// Toolbar toggle; auto-scrolls to the newest changed block after each
@@ -77,7 +77,11 @@ final class DocumentReloadController {
         return requestedBlockID
     }
 
-    private var lastText: String = ""
+    var savedText: String { diskSnapshot?.text ?? "" }
+    private(set) var needsSaveAs = false
+    private(set) var isParsingWrite = false
+    private var reloadAfterWrite: Bool?
+    private var pendingCaretLine: Int?
     private var diskSnapshot: DocumentFileIO.Snapshot?
     private var reloadGeneration = 0
     private var editRevision = 0
@@ -86,7 +90,7 @@ final class DocumentReloadController {
     /// The current Markdown source: the live edit buffer while editing,
     /// otherwise the last text read from disk. Used by Copy as Rich
     /// Text's plain-Markdown pasteboard fallback.
-    var currentText: String { isEditing ? editedText : lastText }
+    var currentText: String { isEditing ? editedText : savedText }
     var hasUTF8BOM: Bool { diskSnapshot?.data.starts(with: [0xEF, 0xBB, 0xBF]) == true }
     private var watcher: FileWatcher?
     private var initialTask: Task<Void, Never>?
@@ -158,6 +162,8 @@ final class DocumentReloadController {
         reloadGeneration += 1
         initialTask?.cancel()
         reloadTask?.cancel()
+        isParsingWrite = false
+        reloadAfterWrite = nil
         watcher = nil
         pulseClearTask?.cancel()
         FolderAccessStore.shared.noteDocumentClosed(url)
@@ -190,7 +196,6 @@ final class DocumentReloadController {
                 switch result {
                 case .success(let (snapshot, parsed)):
                     self.diskSnapshot = snapshot
-                    self.lastText = snapshot.text
                     self.blocks = parsed.blocks
                     self.parsedDocument = parsed
                     self.loadError = nil
@@ -198,8 +203,8 @@ final class DocumentReloadController {
                     self.parsedDocument = nil
                     self.loadError = "Couldn\u{2019}t open \(fileURL.lastPathComponent): \(error.localizedDescription)"
                 }
-                self.onInitialLoaded?()
                 if self.loadError == nil { self.onDocumentChanged?() }
+                self.onInitialLoaded?()
             }
         }
     }
@@ -213,8 +218,7 @@ final class DocumentReloadController {
     /// the buffer untouched until the user decides. Never a modal dialog.
     private func handleExternalChange() {
         guard !isStopped else { return }
-        if isLoading { loadInitial(); return }
-        if loadError != nil { loadInitial(); return }
+        if isLoading || diskSnapshot == nil { loadInitial(); return }
         performReload(external: true)
     }
 
@@ -223,12 +227,18 @@ final class DocumentReloadController {
     /// "Updated just now". The read always happens off the main actor; a
     /// dirty buffer turns a real change into the conflict banner on return.
     private func performReload(external: Bool = false) {
+        // Incremental parsing needs blocks from the same revision as savedText.
+        if isParsingWrite {
+            // A pending Take Theirs must still run even if the watcher also fires.
+            reloadAfterWrite = (reloadAfterWrite ?? true) && external
+            return
+        }
         reloadTask?.cancel()
         reloadGeneration += 1
         let generation = reloadGeneration
         let revision = editRevision
         let oldBlocks = blocks
-        let oldText = lastText
+        let oldText = savedText
         let fileURL = url
 
         let signpostID = signposter.makeSignpostID()
@@ -236,17 +246,22 @@ final class DocumentReloadController {
         let startTime = DispatchTime.now()
 
         reloadTask = Task.detached(priority: .userInitiated) { [signposter] in
-            let result = computeReload(url: fileURL, oldText: oldText, oldBlocks: oldBlocks)
-            guard let result else {
-                await MainActor.run { signposter.endInterval("liveReload", interval) }
-                return
-            }
+            let outcome = Result { try computeReload(url: fileURL, oldText: oldText, oldBlocks: oldBlocks) }
             await MainActor.run { [weak self] in
                 signposter.endInterval("liveReload", interval)
-                self?.onReloadReady?()
                 guard let self, !self.isStopped, self.reloadGeneration == generation else { return }
+                let result: ReloadResult
+                do {
+                    guard let computed = try outcome.get() else { return }
+                    result = computed
+                } catch {
+                    self.loadError = "Couldn\u{2019}t open \(fileURL.lastPathComponent): \(error.localizedDescription)"
+                    return
+                }
+                self.onReloadReady?()
+                self.loadError = nil
                 if external {
-                    guard result.snapshot != self.diskSnapshot else { return }
+                    guard result.snapshot != (self.approvedDiskSnapshot ?? self.diskSnapshot) else { return }
                     self.hasExternalChanges = true
                     self.lastExternalChange = Date()
                 }
@@ -264,10 +279,9 @@ final class DocumentReloadController {
     }
 
     private func apply(_ result: ReloadResult, startTime: DispatchTime) {
+        let changed = !result.newText.utf8.elementsEqual(savedText.utf8)
         diskSnapshot = result.snapshot
         if isEditing, conflictState == .clean { editedText = result.newText }
-        let changed = !result.newText.utf8.elementsEqual(lastText.utf8)
-        lastText = result.newText
         guard changed else { return }
 
         let currentAnchorID = visibleBlockID
@@ -313,7 +327,7 @@ final class DocumentReloadController {
         onDocumentChanged?()
 
         if !changedIDs.isEmpty {
-            schedulePulseClear(changedIDs)
+            schedulePulseClear()
         }
 
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startTime.uptimeNanoseconds) / 1_000_000
@@ -324,12 +338,12 @@ final class DocumentReloadController {
     /// of `pulsedBlockIDs` after it's had time to play, so a later reload
     /// that happens to reuse the same id (rare — same content again) can
     /// pulse again from a clean slate.
-    private func schedulePulseClear(_ ids: Set<String>) {
+    private func schedulePulseClear() {
         pulseClearTask?.cancel()
         pulseClearTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(900))
             guard !Task.isCancelled else { return }
-            self?.pulsedBlockIDs.subtract(ids)
+            self?.pulsedBlockIDs.removeAll()
         }
     }
 
@@ -342,10 +356,11 @@ final class DocumentReloadController {
     /// there's no scroll anchor yet (top of document is fine).
     func enterEditMode() -> Int? {
         guard !isEditing, !isLoading, loadError == nil else { return nil }
-        editedText = lastText
+        pendingCaretLine = nil
+        editedText = savedText
         isEditing = true
         conflictState = .clean
-        window?.isDocumentEdited = false
+        window?.isDocumentEdited = hasUnsavedEdits
 
         guard let anchorID = visibleBlockID,
               let block = blocks.first(where: { $0.id == anchorID }),
@@ -368,9 +383,16 @@ final class DocumentReloadController {
         isEditing = false
 
         guard let caretLine else { return (true, nil) }
-        let bodyLine = caretLine - MarkdownParser.bodyLineOffset(in: editedText)
-        guard let index = BlockPosition.blockIndex(forLine: bodyLine, in: blocks) else { return (true, nil) }
-        return (true, blocks[index].id)
+        if isParsingWrite {
+            pendingCaretLine = caretLine
+            return (true, nil)
+        }
+        return (true, blockID(atCaretLine: caretLine))
+    }
+
+    private func blockID(atCaretLine line: Int) -> String? {
+        let bodyLine = line - MarkdownParser.bodyLineOffset(in: savedText)
+        return BlockPosition.blockIndex(forLine: bodyLine, in: blocks).map { blocks[$0].id }
     }
 
     /// Notifies the controller that the editor's buffer text changed,
@@ -383,10 +405,9 @@ final class DocumentReloadController {
         // without copying the buffer into `Data` on every keystroke.
         if !text.utf8.elementsEqual(editedText.utf8) {
             editRevision += 1
-            approvedDiskSnapshot = nil
         }
         editedText = text
-        let isDirtyNow = !text.utf8.elementsEqual(lastText.utf8)
+        let isDirtyNow = approvedDiskSnapshot != nil || !text.utf8.elementsEqual(savedText.utf8)
         switch (conflictState, isDirtyNow) {
         case (.clean, true):
             conflictState = EditConflictMachine.transition(state: .clean, event: .bufferEdited).state
@@ -395,7 +416,7 @@ final class DocumentReloadController {
         default:
             break
         }
-        window?.isDocumentEdited = conflictState != .clean
+        window?.isDocumentEdited = hasUnsavedEdits
     }
 
     /// ⌘S: atomically writes `editedText` to disk, suppressing the
@@ -416,16 +437,8 @@ final class DocumentReloadController {
                 return false
             }
             let saved = try DocumentFileIO.replace(url, text: editedText, expected: expected)
-            watcher?.expectOwnWrite(contents: saved.data)
-            reloadGeneration += 1
-            diskSnapshot = saved
-            lastText = editedText
-            let parsed = MarkdownParser.parseDocumentResult(editedText, mdx: MarkdownParser.isMDX(url))
-            blocks = parsed.blocks
-            parsedDocument = parsed
-            onDocumentChanged?()
             conflictState = EditConflictMachine.transition(state: conflictState, event: .bufferSettled).state
-            window?.isDocumentEdited = false
+            applyWrite(saved)
             saveError = nil
             approvedDiskSnapshot = nil
             return true
@@ -435,24 +448,24 @@ final class DocumentReloadController {
         }
     }
 
-    var hasUnsavedEdits: Bool { isEditing && conflictState != .clean }
+    var hasUnsavedEdits: Bool { needsSaveAs || conflictState != .clean }
 
     /// Used before navigation, closing, and app termination.
     func prepareToLeave() -> Bool {
-        guard hasUnsavedEdits else { return true }
+        guard isEditing, conflictState != .clean else { return true }
         return save()
     }
 
     /// "Discard Changes" when a close/quit can't save: drop the buffer back
     /// to the last text read from disk.
     func discardEdits() {
-        guard isEditing else { return }
-        editedText = lastText
+        needsSaveAs = false
+        editedText = savedText
         editRevision += 1
         approvedDiskSnapshot = nil
         saveError = nil
         conflictState = .clean
-        window?.isDocumentEdited = false
+        window?.isDocumentEdited = hasUnsavedEdits
     }
 
     /// "Keep mine" at the conflict banner: dismiss it, keep the buffer
@@ -469,7 +482,6 @@ final class DocumentReloadController {
     func resolveConflictTakeTheirs() {
         guard conflictState == .conflictPending else { return }
         approvedDiskSnapshot = nil
-        reloadGeneration += 1
         editRevision += 1
         conflictState = EditConflictMachine.transition(state: conflictState, event: .takeTheirs).state
         performReload()
@@ -490,7 +502,7 @@ final class DocumentReloadController {
             return
         }
         guard let newText = CheckboxWriteBack.flip(
-            fileText: lastText, blockStartLine: blockStartLine, itemLineOffset: itemLineOffset, checked: checked
+            fileText: savedText, blockStartLine: blockStartLine, itemLineOffset: itemLineOffset, checked: checked
         ) else {
             handleExternalChange()
             return
@@ -498,18 +510,42 @@ final class DocumentReloadController {
 
         do {
             let saved = try DocumentFileIO.replace(url, text: newText, expected: current)
-            watcher?.expectOwnWrite(contents: saved.data)
-            reloadGeneration += 1
-            diskSnapshot = saved
-            let parsed = MarkdownParser.parseDocumentResult(newText, mdx: MarkdownParser.isMDX(url))
-            blocks = parsed.blocks
-            parsedDocument = parsed
-            lastText = newText
-            onDocumentChanged?()
+            applyWrite(saved)
         } catch {
             // Write failed (permissions/volume gone); the in-memory model
             // is untouched, so the UI simply doesn't reflect the click —
             // consistent with "don't write blind" for the failure case too.
+        }
+    }
+
+    private func applyWrite(_ saved: DocumentFileIO.Snapshot) {
+        watcher?.expectOwnWrite(contents: saved.data)
+        diskSnapshot = saved
+        needsSaveAs = DocumentOpener.shared.isUntitled(url)
+        window?.isDocumentEdited = hasUnsavedEdits
+        reloadTask?.cancel()
+        reloadGeneration += 1
+        let generation = reloadGeneration
+        let mdx = MarkdownParser.isMDX(url)
+        isParsingWrite = true
+        reloadTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard !Task.isCancelled else { return }
+            let parsed = MarkdownParser.parseDocumentResult(saved.text, mdx: mdx)
+            await MainActor.run { [weak self] in
+                guard let self, !self.isStopped, self.reloadGeneration == generation else { return }
+                self.blocks = parsed.blocks
+                self.parsedDocument = parsed
+                self.isParsingWrite = false
+                if let line = self.pendingCaretLine {
+                    self.requestedBlockID = self.blockID(atCaretLine: line)
+                    self.pendingCaretLine = nil
+                }
+                self.onDocumentChanged?()
+                if let external = self.reloadAfterWrite {
+                    self.reloadAfterWrite = nil
+                    self.performReload(external: external)
+                }
+            }
         }
     }
 }
@@ -536,15 +572,16 @@ private struct ReloadResult: Sendable {
 /// Free function (not a method) so it carries no implicit `self`/actor
 /// isolation into the `Task.detached` closure that calls it — only value
 /// types cross that boundary.
-private nonisolated func computeReload(url: URL, oldText: String, oldBlocks: [Block]) -> ReloadResult? {
+private nonisolated func computeReload(url: URL, oldText: String, oldBlocks: [Block]) throws -> ReloadResult? {
     guard !Task.isCancelled else { return nil }
     let didAccess = url.startAccessingSecurityScopedResource()
     defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
-    guard let snapshot = try? DocumentFileIO.read(url) else {
-        // Read races with an in-flight delete/replace are expected and
-        // harmless here: the watcher's own removed-state tracking (not
-        // this pipeline) is what surfaces that to the UI. Just skip this
-        // reload attempt; the next settled write will trigger another.
+    let snapshot: DocumentFileIO.Snapshot
+    do {
+        snapshot = try DocumentFileIO.read(url)
+    } catch let error as CocoaError where [.fileNoSuchFile, .fileReadNoSuchFile].contains(error.code) {
+        return nil // FileWatcher handles delete/recreate races.
+    } catch let error as POSIXError where error.code == .ENOENT {
         return nil
     }
     guard !Task.isCancelled else { return nil }

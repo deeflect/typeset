@@ -53,6 +53,20 @@ struct CheckboxWriteBackTests {
         #expect(result == "- parent\n  - [x] child\n")
     }
 
+    @Test func handlesBlockquoteAndStackedListTasks() {
+        #expect(CheckboxWriteBack.flip(fileText: "> - [ ] quoted\n", blockStartLine: 0, itemLineOffset: 0, checked: true)
+            == "> - [x] quoted\n")
+        #expect(CheckboxWriteBack.flip(fileText: ">- [x] tight\n", blockStartLine: 0, itemLineOffset: 0, checked: false)
+            == ">- [ ] tight\n")
+        #expect(CheckboxWriteBack.flip(fileText: "> > 1. [ ] deep\n", blockStartLine: 0, itemLineOffset: 0, checked: true)
+            == "> > 1. [x] deep\n")
+        #expect(CheckboxWriteBack.flip(fileText: "1. - [ ] stacked\n", blockStartLine: 0, itemLineOffset: 0, checked: true)
+            == "1. - [x] stacked\n")
+        #expect(CheckboxWriteBack.flip(fileText: "- > - [ ] mixed\n", blockStartLine: 0, itemLineOffset: 0, checked: true)
+            == "- > - [x] mixed\n")
+        #expect(CheckboxWriteBack.flip(fileText: "> [ ] not a list\n", blockStartLine: 0, itemLineOffset: 0, checked: true) == nil)
+    }
+
     @Test func handlesFrontmatterOffset() {
         let text = "---\ntitle: X\n---\n- [ ] item\n"
         // body (after frontmatter split) is "- [ ] item\n", so the item is

@@ -1144,5 +1144,90 @@ extension NativeMarkdownDocumentTests {
         guard case .failure = await renderer.render("\\frac{", kind: .displayMath, isDark: false, fontSize: 16) else {
             return XCTFail("broken TeX rendered unexpectedly")
         }
+
+        let cancelledTask = Task { () -> DiagramRenderer.Result in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await renderer.render("graph TD\n  CancelledA --> CancelledB", kind: .mermaid, isDark: false, fontSize: 16)
+        }
+        if case .image = await cancelledTask.value {
+            XCTFail("pre-cancelled diagram render should not execute")
+        }
+    }
+
+    func testNestedMDXWithTabAttributesBuildsWithoutCrashing() {
+        let source = "<Card>\n<Card\ttitle=\"x\">\nhi\n</Card>\n"
+        let url = URL(fileURLWithPath: "/tmp/tab-nested.mdx")
+        let blocks = MarkdownParser.parse(source, mdx: true)
+        let doc = NativeMarkdownDocument.build(source: source, blocks: blocks, theme: Theme(colorScheme: .light, scale: 1), documentURL: url)
+        XCTAssertTrue(doc.attributedString.string.contains("hi"))
+    }
+
+    @MainActor func testDrawingTopViewportWithManyMarkersPreservesNonContiguousLayout() {
+        _ = NSApplication.shared
+        let source = (0..<400).map { "Paragraph \($0) with enough words to span a line cleanly." }.joined(separator: "\n\n")
+        let blocks = MarkdownParser.parse(source)
+        let theme = Theme(colorScheme: .light, scale: 1)
+        let doc = NativeMarkdownDocument.build(source: source, blocks: blocks, theme: theme, documentURL: nil)
+        let controller = NativeMarkdownReadingView.Controller()
+        let hosting = NSHostingView(rootView: NativeMarkdownReadingView(document: doc, theme: theme, controller: controller))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 320), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = hosting
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        controller.markChanged(blockIDs: Set(blocks.map(\.id)))
+
+        guard let textView = findTextView(in: hosting), let layout = textView.layoutManager else {
+            return XCTFail("missing reader text view")
+        }
+        textView.displayIfNeeded()
+        let firstUnlaid = layout.firstUnlaidCharacterIndex()
+        XCTAssertLessThan(firstUnlaid, textView.string.utf16.count, "drawing visible rect should not force layout of the entire document")
+    }
+
+    @MainActor func testVerticalResizeDoesNotRewriteUnchangedImageAttachments() async throws {
+        _ = NSApplication.shared
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("typeset-resize-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let imageURL = dir.appendingPathComponent("dot.png")
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 80, pixelsHigh: 40, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(to: imageURL)
+
+        let docURL = dir.appendingPathComponent("doc.md")
+        let source = "![dot](dot.png)\n"
+        let theme = Theme(colorScheme: .light, scale: 1)
+        let doc = NativeMarkdownDocument.build(source: source, blocks: MarkdownParser.parse(source), theme: theme, documentURL: docURL)
+        let controller = NativeMarkdownReadingView.Controller()
+        let hosting = NSHostingView(rootView: NativeMarkdownReadingView(document: doc, theme: theme, controller: controller))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 400), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = hosting
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        hosting.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(50))
+
+        guard let textView = findTextView(in: hosting) else {
+            return XCTFail("missing reader text view")
+        }
+        let imageLocation = try XCTUnwrap(doc.images.first?.range.location)
+        for _ in 0..<40 {
+            if (textView.textStorage?.attribute(.attachment, at: imageLocation, effectiveRange: nil) as? NSTextAttachment)?.attachmentCell is LoadedImageCell {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let before = try XCTUnwrap(textView.textStorage?.attribute(.attachment, at: imageLocation, effectiveRange: nil) as? NSTextAttachment)
+        XCTAssertTrue(before.attachmentCell is LoadedImageCell)
+
+        // Vertical resize keeps container width identical (680 pt): attachment should stay untouched.
+        window.setContentSize(NSSize(width: 900, height: 520))
+        hosting.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(50))
+        let after = try XCTUnwrap(textView.textStorage?.attribute(.attachment, at: imageLocation, effectiveRange: nil) as? NSTextAttachment)
+        XCTAssertTrue(before === after, "vertical resize with unchanged measure should not replace loaded image attachment")
     }
 }

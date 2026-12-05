@@ -185,7 +185,6 @@ final class WindowModel {
         controller.window = window
         controller.onInitialLoaded = { [weak self, weak controller] in
             guard let self, let controller else { return }
-            self.outlineItems = OutlineBuilder.build(from: controller.blocks)
             if controller.loadError == nil, let stored = LastViewedStore.shared.blockIDs(for: url) {
                 (self.changedSinceViewed, self.removedSinceViewed) = BlockDiffer.changesSince(stored: stored, current: controller.blocks)
                 self.nativeReader.markChanged(blockIDs: Set(self.changedSinceViewed))
@@ -222,12 +221,13 @@ final class WindowModel {
     }
 
     private func buildSnapshot(for controller: DocumentReloadController) {
+        guard !controller.isParsingWrite else { return }
         snapshotGeneration += 1
         let generation = snapshotGeneration
         snapshotTask?.cancel()
-        let source = controller.currentText
+        let source = controller.savedText
         let blocks = controller.blocks
-        let parsed = controller.isEditing ? nil : controller.parsedDocument
+        let parsed = controller.parsedDocument
         let theme = readingTheme
         let url = controller.url
         let expanded = expanded
@@ -272,7 +272,7 @@ final class WindowModel {
             presentAccessHint(for: std)
             return
         }
-        guard controller?.prepareToLeave() ?? true else { return }
+        guard prepareToLeaveDocument(closing: false) else { return }
         saveScrollAnchor()
         rememberViewed()
         if historyIndex < history.count - 1 {
@@ -294,7 +294,7 @@ final class WindowModel {
 
     func goBack() {
         guard canGoBack else { return }
-        guard controller?.prepareToLeave() ?? true else { return }
+        guard prepareToLeaveDocument(closing: false) else { return }
         saveScrollAnchor()
         rememberViewed()
         historyIndex -= 1
@@ -303,7 +303,7 @@ final class WindowModel {
 
     func goForward() {
         guard canGoForward else { return }
-        guard controller?.prepareToLeave() ?? true else { return }
+        guard prepareToLeaveDocument(closing: false) else { return }
         saveScrollAnchor()
         rememberViewed()
         historyIndex += 1
@@ -462,7 +462,7 @@ final class WindowModel {
     /// File ▸ Save As… and the save-error banner's fallback.
     @discardableResult
     func saveAsWithPanel() -> Bool {
-        guard controller?.isEditing == true else { return false }
+        guard canSaveAs else { return false }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = currentURL?.lastPathComponent ?? "Untitled.md"
         guard panel.runModal() == .OK, let destination = panel.url else { return false }
@@ -471,14 +471,14 @@ final class WindowModel {
 
     @discardableResult
     func saveAs(to destination: URL) -> Bool {
-        guard let controller, controller.isEditing else { return false }
+        guard let controller, canSaveAs else { return false }
         let destination = destination.standardizedFileURL
         guard destination.resolvingSymlinksInPath() != currentURL?.resolvingSymlinksInPath() else {
             controller.saveError = "Choose a different file to save to"
             return false
         }
         do {
-            _ = try DocumentFileIO.replace(destination, text: controller.editedText, preserveBOM: controller.hasUTF8BOM)
+            _ = try DocumentFileIO.replace(destination, text: controller.currentText, preserveBOM: controller.hasUTF8BOM)
             history[historyIndex] = destination
             activate(destination, restoreScroll: false)
             return true
@@ -488,7 +488,11 @@ final class WindowModel {
         }
     }
 
-    var canSave: Bool { controller?.isEditing == true && controller?.conflictState == .dirty }
+    var canSaveAs: Bool { controller?.isEditing == true || controller?.needsSaveAs == true }
+    var canSave: Bool {
+        guard let controller, controller.conflictState != .conflictPending else { return false }
+        return controller.hasUnsavedEdits
+    }
     var hasLoadedSource: Bool { controller != nil && controller?.isLoading == false && controller?.loadError == nil }
     var canFind: Bool {
         guard let controller else { return false }
@@ -515,9 +519,14 @@ final class WindowModel {
 
     func prepareToClose() -> Bool {
         defer { rememberViewed() }
+        return prepareToLeaveDocument(closing: true)
+    }
+
+    private func prepareToLeaveDocument(closing: Bool) -> Bool {
         guard let controller else { return true }
         let untitled = DocumentOpener.shared.isUntitled(controller.url)
         if untitled ? !controller.hasUnsavedEdits : controller.prepareToLeave() { return true }
+        guard closing || untitled else { return false }
         let name = controller.url.lastPathComponent
         let detail: String
         if untitled {

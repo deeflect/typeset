@@ -72,35 +72,42 @@ public final class CodeHighlighter: @unchecked Sendable {
 
     /// Native token colors for TextKit and rich export; keeps the caller's font.
     public func highlightedNative(code: String, language: String?, isDark: Bool) async -> NSAttributedString? {
-        guard let language = Self.supportedLanguage(language, code: code) else { return nil }
+        guard !Task.isCancelled, let language = Self.supportedLanguage(language, code: code) else { return nil }
         let key = Self.cacheKey(code: code, language: language, isDark: isDark)
         if let hit = nativeCache.object(forKey: key as NSString) { return hit.attributed }
-        let cached: Cached? = await withCheckedContinuation { continuation in
-            queue.async {
-                let nsKey = key as NSString
-                if let hit = self.nativeCache.object(forKey: nsKey) {
-                    continuation.resume(returning: hit)
-                    return
-                }
-                guard let engine = self.engine(isDark: isDark),
-                      let raw = engine.highlight(code, as: language, fastRender: true) else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                let result = NSMutableAttributedString(attributedString: raw)
-                result.removeAttribute(.font, range: NSRange(location: 0, length: result.length))
-                if isDark {
-                    var fixes: [(NSRange, NSColor)] = []
-                    result.enumerateAttribute(.foregroundColor, in: NSRange(location: 0, length: result.length)) { value, range, _ in
-                        if let color = value as? NSColor { fixes.append((range, Self.readableDarkColor(color))) }
+        let cancellation = TaskCancellationFlag()
+        let cached: Cached? = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                queue.async {
+                    guard !cancellation.isStopped else {
+                        continuation.resume(returning: nil)
+                        return
                     }
-                    for (range, color) in fixes { result.addAttribute(.foregroundColor, value: color, range: range) }
+                    let nsKey = key as NSString
+                    if let hit = self.nativeCache.object(forKey: nsKey) {
+                        continuation.resume(returning: hit)
+                        return
+                    }
+                    guard let engine = self.engine(isDark: isDark),
+                          let raw = engine.highlight(code, as: language, fastRender: true) else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let result = NSMutableAttributedString(attributedString: raw)
+                    result.removeAttribute(.font, range: NSRange(location: 0, length: result.length))
+                    if isDark {
+                        var fixes: [(NSRange, NSColor)] = []
+                        result.enumerateAttribute(.foregroundColor, in: NSRange(location: 0, length: result.length)) { value, range, _ in
+                            if let color = value as? NSColor { fixes.append((range, Self.readableDarkColor(color))) }
+                        }
+                        for (range, color) in fixes { result.addAttribute(.foregroundColor, value: color, range: range) }
+                    }
+                    let entry = Cached(result.copy() as! NSAttributedString)
+                    self.nativeCache.setObject(entry, forKey: nsKey)
+                    continuation.resume(returning: entry)
                 }
-                let entry = Cached(result.copy() as! NSAttributedString)
-                self.nativeCache.setObject(entry, forKey: nsKey)
-                continuation.resume(returning: entry)
             }
-        }
+        } onCancel: { cancellation.stop() }
         return cached?.attributed
     }
 

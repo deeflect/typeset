@@ -150,6 +150,7 @@ struct DocumentWindow: View {
                 if controller.isEditing {
                     SourceEditorView(
                         text: editedTextBinding(controller),
+                        colorScheme: colorScheme,
                         colors: syntaxColors,
                         handle: model.editorHandle
                     )

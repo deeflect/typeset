@@ -136,7 +136,7 @@ public struct NativeMarkdownDocument: @unchecked Sendable {
         if !esm.isEmpty { writer.renderMDXImports(esm) }
         let document = parsed ?? Document(parsing: MarkdownParser.bodyForParsing(mdxNodes.isEmpty ? body : MDXScanner.masked(body, nodes: mdxNodes)))
         if cancellable && Task<Never, Never>.isCancelled { return nil }
-        let byLine = Dictionary(uniqueKeysWithValues: blocks.filter { $0.startLine >= 0 }.map { ($0.startLine, $0) })
+        let byLine = Dictionary(blocks.filter { $0.startLine >= 0 }.map { ($0.startLine, $0) }, uniquingKeysWith: { first, _ in first })
         func renderTags(before line: Int) {
             while nextTag < mdxTags.count, mdxTags[nextTag].line < line {
                 let tag = mdxTags[nextTag]

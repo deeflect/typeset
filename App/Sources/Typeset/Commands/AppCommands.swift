@@ -61,7 +61,7 @@ struct TypesetCommands: Commands {
                 .disabled(!(activeModel?.canSave ?? false))
             Button("Save As…") { activeModel?.saveAsWithPanel() }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
-                .disabled(activeModel?.controller?.isEditing != true)
+                .disabled(activeModel?.canSaveAs != true)
             Divider()
             Button("Export as PDF…") { activeModel?.exportPDF() }
                 .keyboardShortcut("e", modifiers: [.command, .shift])

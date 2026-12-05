@@ -48,7 +48,7 @@ public enum CheckboxWriteBack {
     /// from those three groups with only the state character replaced
     /// preserves the rest of the line byte-for-byte.
     private static let markerPattern = try! NSRegularExpression(
-        pattern: #"^(\s*(?:[-*+]|\d{1,9}[.)])\s+\[)([ xX])(\].*)$"#)
+        pattern: #"^((?:[ \t]*(?:>[ \t]?|(?:[-*+]|\d{1,9}[.)])[ \t]+))*[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+\[)([ xX])(\].*)$"#)
 
     private static func flippedLine(_ line: String, checked: Bool) -> String? {
         let range = NSRange(line.startIndex..., in: line)

@@ -129,4 +129,15 @@ struct MDXScannerTests {
         #expect(MDXScanner.scan(esm).isEmpty)
         #expect(Date().timeIntervalSince(start) < 1)
     }
+
+    @Test func nestedSameNameWithTabAttributesDoesNotDuplicateCloser() {
+        let body = "<Card>\n<Card\ttitle=\"x\">\nhi\n</Card>"
+        let nodes = MDXScanner.scan(body)
+        #expect(nodes.count == 1)
+        #expect(nodes[0].lines == 1...1)
+        #expect(nodes[0].closingLine == 3)
+        let blocks = MarkdownParser.parse(body, mdx: true)
+        let lines = blocks.map(\.startLine)
+        #expect(lines.count == Set(lines).count)
+    }
 }

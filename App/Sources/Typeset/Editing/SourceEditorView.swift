@@ -73,6 +73,7 @@ final class SourceEditorHandle {
 /// spellcheck/dictation/IME are left at their NSTextView defaults.
 struct SourceEditorView: NSViewRepresentable {
     @Binding var text: String
+    let colorScheme: ColorScheme
     let colors: MarkdownSyntaxStyler.Colors
     let handle: SourceEditorHandle
 
@@ -142,10 +143,12 @@ struct SourceEditorView: NSViewRepresentable {
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let textView = scrollView.documentView as? NSTextView else { return }
+        let schemeChanged = context.coordinator.parent.colorScheme != colorScheme
         context.coordinator.parent = self
         // Compared against the last text we exchanged with the binding, not
         // `textView.string` (which bridges a full copy on every update).
-        if text != context.coordinator.syncedText {
+        let textChanged = text != context.coordinator.syncedText
+        if textChanged {
             // External change (e.g. a silent watcher reload while clean) —
             // replace the buffer and restyle the whole document, since this
             // isn't a local edit the incremental path can target. Undo
@@ -154,9 +157,9 @@ struct SourceEditorView: NSViewRepresentable {
             textView.string = text
             context.coordinator.syncedText = text
             textView.undoManager?.removeAllActions()
-            if let storage = textView.textStorage {
-                MarkdownSyntaxStyler.styleFullDocument(storage, baseFont: Self.font, colors: colors)
-            }
+        }
+        if (schemeChanged || textChanged), let storage = textView.textStorage {
+            MarkdownSyntaxStyler.styleFullDocument(storage, baseFont: Self.font, colors: colors)
         }
     }
 

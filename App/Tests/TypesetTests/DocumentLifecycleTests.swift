@@ -90,9 +90,27 @@ final class DocumentLifecycleTests: XCTestCase {
         XCTAssertFalse(controller.prepareToLeave())
         XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "# External\n")
         controller.resolveConflictKeepMine()
+        controller.noteEditedTextChanged("# Local!\n")
         XCTAssertTrue(controller.save())
-        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "# Local\n")
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "# Local!\n")
         controller.stop()
+    }
+
+    func testKeepMineApprovalOnlyCoversTheChosenDiskVersion() async throws {
+        let url = try file()
+        let controller = await loaded(url)
+        defer { controller.stop() }
+        _ = controller.enterEditMode()
+        controller.noteEditedTextChanged("# Local")
+        try Data("# External".utf8).write(to: url, options: .atomic)
+        XCTAssertFalse(controller.save())
+        controller.resolveConflictKeepMine()
+        controller.noteEditedTextChanged("# Original\n")
+        XCTAssertEqual(controller.conflictState, .dirty)
+        try Data("# New external".utf8).write(to: url, options: .atomic)
+        XCTAssertFalse(controller.save())
+        XCTAssertEqual(controller.conflictState, .conflictPending)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "# New external")
     }
 
     func testFailedSaveRetainsBufferAndBlocksClose() async throws {
@@ -209,6 +227,79 @@ final class DocumentLifecycleTests: XCTestCase {
         XCTAssertEqual(controller.conflictState, .conflictPending)
         XCTAssertEqual(try String(contentsOf: other, encoding: .utf8), "# Other\n")
         controller.stop()
+    }
+
+    func testUntitledPreviewStillRequiresSaveAsBeforeLeaving() async throws {
+        let url = try DocumentOpener.shared.createClipboardDocument(text: "# Clipboard")
+        let destination = try file()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let model = WindowModel()
+        defer { model.stop() }
+        var prompts = 0
+        model.resolveUnsaved = { _, _ in prompts += 1; return .cancel }
+        model.load(initial: url)
+        while model.controller?.isLoading == true { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(model.prepareToClose())
+        model.toggleEditMode()
+        model.controller?.noteEditedTextChanged("# Edited")
+        model.toggleEditMode()
+        XCTAssertEqual(model.controller?.isEditing, false)
+        XCTAssertTrue(model.canSave)
+        XCTAssertFalse(model.prepareToClose())
+        model.navigate(to: destination)
+        XCTAssertEqual(model.currentURL, url.standardizedFileURL)
+        XCTAssertEqual(prompts, 2)
+        XCTAssertTrue(model.saveAs(to: destination))
+        XCTAssertEqual(try String(contentsOf: destination, encoding: .utf8), "# Edited")
+        XCTAssertTrue(model.prepareToClose())
+        XCTAssertEqual(prompts, 2)
+    }
+
+    func testExitEditModeAnchorsInLatestSavedParse() async throws {
+        let controller = await loaded(try file())
+        defer { controller.stop() }
+        _ = controller.enterEditMode()
+        controller.noteEditedTextChanged("# Earlier save")
+        XCTAssertTrue(controller.save())
+        let source = "---\nkey: value\n---\n# New\n\n## Target\n"
+        controller.noteEditedTextChanged(source)
+        let applied = expectation(description: "Latest parse applied")
+        controller.onDocumentChanged = { applied.fulfill() }
+        XCTAssertTrue(controller.exitEditMode(caretLine: 5).allowed)
+        await fulfillment(of: [applied], timeout: 3)
+        let expected = MarkdownParser.parseDocumentResult(source).blocks
+        XCTAssertEqual(controller.blocks.map(\.id), expected.map(\.id))
+        XCTAssertEqual(controller.takeRequestedBlockID(), try XCTUnwrap(expected.last).id)
+    }
+
+    func testRapidReloadsClearAllPulses() async throws {
+        let url = try file("# First\n")
+        let controller = await loaded(url)
+        defer { controller.stop() }
+        for heading in ["Second", "Third"] {
+            let applied = expectation(description: "Reload \(heading)")
+            controller.onReloadApplied = { _ in applied.fulfill() }
+            try Data("# \(heading)\n".utf8).write(to: url, options: .atomic)
+            await fulfillment(of: [applied], timeout: 3)
+        }
+        XCTAssertEqual(controller.pulsedBlockIDs.count, 2)
+        for _ in 0..<200 where !controller.pulsedBlockIDs.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(controller.pulsedBlockIDs.isEmpty)
+    }
+
+    func testInvalidUTF8ReloadShowsErrorAndRecovers() async throws {
+        let url = try file()
+        let controller = await loaded(url)
+        defer { controller.stop() }
+        try Data([0xff]).write(to: url, options: .atomic)
+        for _ in 0..<200 where controller.loadError == nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNotNil(controller.loadError)
+        try Data("# Original\n".utf8).write(to: url, options: .atomic)
+        for _ in 0..<200 where controller.loadError != nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(controller.loadError)
+        XCTAssertFalse(controller.blocks.isEmpty)
     }
 
     func testLateReloadDoesNotReplaceNewEdit() async throws {
@@ -449,12 +540,14 @@ final class DocumentLifecycleTests: XCTestCase {
         controller.stop()
     }
 
-    func testExternalBufferReplaceClearsEditorUndo() async throws {
+    func testAppearanceChangeKeepsEditorUndoAndExternalBufferReplaceClearsIt() async throws {
         let handle = SourceEditorHandle()
         let color = NSColor.labelColor
         let colors = MarkdownSyntaxStyler.Colors(
             heading: color, link: color, code: color, codeBackground: color, dim: color)
-        let hosting = NSHostingView(rootView: SourceEditorView(text: .constant("# One\n"), colors: colors, handle: handle))
+        var source = "`one`"
+        let binding = Binding(get: { source }, set: { source = $0 })
+        let hosting = NSHostingView(rootView: SourceEditorView(text: binding, colorScheme: .light, colors: colors, handle: handle))
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
             styleMask: [.titled], backing: .buffered, defer: false)
@@ -467,7 +560,19 @@ final class DocumentLifecycleTests: XCTestCase {
         let editor = try XCTUnwrap(textView(in: hosting))
         editor.insertText("x", replacementRange: NSRange(location: 0, length: 0))
         XCTAssertTrue(editor.undoManager?.canUndo == true)
-        hosting.rootView = SourceEditorView(text: .constant("# Two\n"), colors: colors, handle: handle)
+        let darkColors = MarkdownSyntaxStyler.Colors(
+            heading: color, link: color, code: color, codeBackground: .black, dim: color)
+        let storage = try XCTUnwrap(editor.textStorage)
+        XCTAssertEqual(storage.attribute(.backgroundColor, at: 2, effectiveRange: nil) as? NSColor, color)
+        hosting.rootView = SourceEditorView(text: binding, colorScheme: .dark, colors: darkColors, handle: handle)
+        for _ in 0..<100 where storage.attribute(.backgroundColor, at: 2, effectiveRange: nil) as? NSColor != .black {
+            hosting.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(storage.attribute(.backgroundColor, at: 2, effectiveRange: nil) as? NSColor, .black)
+        XCTAssertEqual(editor.string, "x`one`")
+        XCTAssertTrue(editor.undoManager?.canUndo == true)
+        hosting.rootView = SourceEditorView(text: .constant("# Two\n"), colorScheme: .light, colors: colors, handle: handle)
         for _ in 0..<100 where editor.string != "# Two\n" {
             hosting.layoutSubtreeIfNeeded()
             try? await Task.sleep(for: .milliseconds(10))
@@ -497,6 +602,8 @@ final class DocumentLifecycleTests: XCTestCase {
         XCTAssertTrue(model.openReadingLink(try XCTUnwrap(link)))
         XCTAssertEqual(model.currentURL, second.standardizedFileURL)
         XCTAssertEqual(model.history.count, 2)
+        while model.controller?.isLoading == true { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(model.scrollToAnchor("part"))
         model.stop()
     }
 
@@ -505,7 +612,7 @@ final class DocumentLifecycleTests: XCTestCase {
         let color = NSColor.labelColor
         let colors = MarkdownSyntaxStyler.Colors(
             heading: color, link: color, code: color, codeBackground: color, dim: color)
-        let hosting = NSHostingView(rootView: SourceEditorView(text: .constant("find me"), colors: colors, handle: handle))
+        let hosting = NSHostingView(rootView: SourceEditorView(text: .constant("find me"), colorScheme: .light, colors: colors, handle: handle))
         hosting.frame = NSRect(x: 0, y: 0, width: 400, height: 300)
         hosting.layoutSubtreeIfNeeded()
         func textView(in view: NSView) -> NSTextView? {

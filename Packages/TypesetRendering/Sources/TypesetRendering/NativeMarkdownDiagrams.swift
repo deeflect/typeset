@@ -31,27 +31,35 @@ public final class DiagramRenderer: @unchecked Sendable {
     private init() {}
 
     public func render(_ source: String, kind: Kind, isDark: Bool, fontSize: CGFloat) async -> Result {
+        guard !Task.isCancelled else { return .failure("Cancelled.") }
         let key = "\(kind)|\(isDark)|\(Int(fontSize.rounded()))|\(source)"
         if let hit = cache.object(forKey: key as NSString) { return hit.result }
-        return await withCheckedContinuation { continuation in
-            queue.async {
-                let nsKey = key as NSString
-                if let hit = self.cache.object(forKey: nsKey) {
-                    continuation.resume(returning: hit.result)
-                    return
+        let cancellation = TaskCancellationFlag()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                queue.async {
+                    guard !cancellation.isStopped else {
+                        continuation.resume(returning: .failure("Cancelled."))
+                        return
+                    }
+                    let nsKey = key as NSString
+                    if let hit = self.cache.object(forKey: nsKey) {
+                        continuation.resume(returning: hit.result)
+                        return
+                    }
+                    let result = Self.renderSync(source, kind: kind, isDark: isDark, fontSize: fontSize)
+                    let cost: Int
+                    switch result {
+                    case .image(let image, let png, _):
+                        cost = Int(image.size.width * image.size.height * 16) + (png?.count ?? 0)
+                    case .failure:
+                        cost = 1024
+                    }
+                    self.cache.setObject(Box(result), forKey: nsKey, cost: cost)
+                    continuation.resume(returning: result)
                 }
-                let result = Self.renderSync(source, kind: kind, isDark: isDark, fontSize: fontSize)
-                let cost: Int
-                switch result {
-                case .image(let image, let png, _):
-                    cost = Int(image.size.width * image.size.height * 16) + (png?.count ?? 0)
-                case .failure:
-                    cost = 1024
-                }
-                self.cache.setObject(Box(result), forKey: nsKey, cost: cost)
-                continuation.resume(returning: result)
             }
-        }
+        } onCancel: { cancellation.stop() }
     }
 
     private static func renderSync(_ source: String, kind: Kind, isDark: Bool, fontSize: CGFloat) -> Result {

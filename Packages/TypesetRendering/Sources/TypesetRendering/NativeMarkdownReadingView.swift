@@ -95,6 +95,7 @@ public struct NativeMarkdownReadingView: NSViewRepresentable {
 
     public static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
         coordinator.cancel()
+        coordinator.view?.stopWash()
         coordinator.controller?.view = nil
         coordinator.view?.delegate = nil
         coordinator.view?.coordinator = nil
@@ -210,6 +211,7 @@ public struct NativeMarkdownReadingView: NSViewRepresentable {
         private var visibleNotificationScheduled = false
         private var measure: CGFloat = 680
         private var minimumGutter: CGFloat = 28
+        private var lastAttachmentWidth: CGFloat?
         private var pulseToken = 0
 
         fileprivate func attach(view: ReadingTextView, scroll: NSScrollView, controller: Controller) {
@@ -546,15 +548,18 @@ public struct NativeMarkdownReadingView: NSViewRepresentable {
             let inset = max(minimumGutter, (scroll.contentView.bounds.width - measure) / 2)
             view.textContainerInset = NSSize(width: inset, height: view.textContainerInset.height)
             let width = max(120, view.textContainer?.containerSize.width ?? 600)
-            for (location, image) in loadedImages where location < (view.textStorage?.length ?? 0) {
-                view.textStorage?.addAttribute(.attachment, value: NativeMarkdownImages.attachment(for: image, maxWidth: width, isDark: document?.isDark == true), range: NSRange(location: location, length: 1))
-            }
-            if let diagrams = document?.diagrams {
-                let isDark = document?.isDark == true
-                for diagram in diagrams where diagram.range.location < (view.textStorage?.length ?? 0) {
-                    guard let result = renderedDiagrams[diagram.range.location],
-                          let attachment = diagram.attachment(for: result, maxWidth: width, existing: nil, isDark: isDark) else { continue }
-                    view.textStorage?.addAttribute(.attachment, value: attachment, range: diagram.range)
+            if lastAttachmentWidth.map({ abs($0 - width) >= 0.5 }) ?? true {
+                lastAttachmentWidth = width
+                for (location, image) in loadedImages where location < (view.textStorage?.length ?? 0) {
+                    view.textStorage?.addAttribute(.attachment, value: NativeMarkdownImages.attachment(for: image, maxWidth: width, isDark: document?.isDark == true), range: NSRange(location: location, length: 1))
+                }
+                if let diagrams = document?.diagrams {
+                    let isDark = document?.isDark == true
+                    for diagram in diagrams where diagram.range.location < (view.textStorage?.length ?? 0) {
+                        guard let result = renderedDiagrams[diagram.range.location],
+                              let attachment = diagram.attachment(for: result, maxWidth: width, existing: nil, isDark: isDark) else { continue }
+                        view.textStorage?.addAttribute(.attachment, value: attachment, range: diagram.range)
+                    }
                 }
             }
             scrolled()
@@ -654,12 +659,18 @@ private final class ReadingTextView: NSTextView {
         washRanges = ranges
         washStart = CACurrentMediaTime() + delay
         washTimer?.invalidate()
-        washTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.stepWash() }
+        washTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            MainActor.assumeIsolated { self.stepWash() }
         }
     }
+    func stopWash() {
+        washRanges = []
+        washTimer?.invalidate()
+        washTimer = nil
+    }
     private func stepWash() {
-        if CACurrentMediaTime() - washStart > 1.6 { washRanges = []; washTimer?.invalidate(); washTimer = nil }
+        if CACurrentMediaTime() - washStart > 1.6 { stopWash() }
         needsDisplay = true
     }
     /// 0→1 over 0.15 s (ease-out), hold to 0.6 s, then ease-out back to 0 by 1.6 s.
@@ -687,7 +698,7 @@ private final class ReadingTextView: NSTextView {
     private var flashGeneration = 0
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard let window else { return }
+        guard let window else { stopWash(); return }
         window.acceptsMouseMovedEvents = true
         // SwiftUI can still be laying out the reader on this turn.
         DispatchQueue.main.async { [weak self] in
@@ -699,24 +710,50 @@ private final class ReadingTextView: NSTextView {
         super.draw(dirtyRect)
         guard !ticks.isEmpty || !markers.isEmpty || !washRanges.isEmpty, let layout = layoutManager, let container = textContainer, let length = textStorage?.length else { return }
         let origin = textContainerOrigin
+        // Clip to already-laid-out visible ranges so drawing never defeats non-contiguous layout.
+        let localDirty = dirtyRect.offsetBy(dx: -origin.x, dy: -origin.y).insetBy(dx: -32, dy: -16)
+        let visibleGlyphs = layout.glyphRange(forBoundingRectWithoutAdditionalLayout: localDirty, in: container)
+        guard visibleGlyphs.length > 0 else { return }
+        let visibleChars = layout.characterRange(forGlyphRange: visibleGlyphs, actualGlyphRange: nil)
+        let visibleEnd = NSMaxRange(visibleChars)
+
         let wash = washAlpha
-        for range in washRanges where NSMaxRange(range) <= length && wash > 0 {
-            let content = NSRange(location: range.location, length: max(0, range.length - 1))
-            let bounds = layout.boundingRect(forGlyphRange: layout.glyphRange(forCharacterRange: content, actualCharacterRange: nil), in: container)
-            let rect = NSRect(x: origin.x - 12, y: origin.y + bounds.minY - 4, width: container.size.width + 24, height: bounds.height + 8)
-            guard rect.intersects(dirtyRect) else { continue }
-            NSColor.controlAccentColor.withAlphaComponent(0.12 * wash).setFill()
-            NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8).fill()
+        if wash > 0, !washRanges.isEmpty {
+            let start = firstIndex(washRanges, endingAfter: visibleChars.location, range: { $0 })
+            for range in washRanges[start...] {
+                if range.location > visibleEnd { break }
+                guard NSMaxRange(range) <= length else { continue }
+                let content = NSRange(location: range.location, length: max(0, range.length - 1))
+                let bounds = layout.boundingRect(forGlyphRange: layout.glyphRange(forCharacterRange: content, actualCharacterRange: nil), in: container)
+                let rect = NSRect(x: origin.x - 12, y: origin.y + bounds.minY - 4, width: container.size.width + 24, height: bounds.height + 8)
+                guard rect.intersects(dirtyRect) else { continue }
+                NSColor.controlAccentColor.withAlphaComponent(0.12 * wash).setFill()
+                NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8).fill()
+            }
         }
-        let bars = markers.map { (range: $0, alpha: CGFloat(0.4)) } + ticks
-        for tick in bars where NSMaxRange(tick.range) <= length {
-            let content = NSRange(location: tick.range.location, length: max(0, tick.range.length - 1))
+        func drawBar(_ range: NSRange, alpha: CGFloat) {
+            guard NSMaxRange(range) <= length else { return }
+            let content = NSRange(location: range.location, length: max(0, range.length - 1))
             let glyphs = layout.glyphRange(forCharacterRange: content, actualCharacterRange: nil)
             let bounds = layout.boundingRect(forGlyphRange: glyphs, in: container)
             let rect = NSRect(x: origin.x - 24, y: origin.y + bounds.minY + 3, width: 3, height: max(6, bounds.height - 6))
-            guard rect.intersects(dirtyRect) else { continue }
-            NSColor.controlAccentColor.withAlphaComponent(tick.alpha).setFill()
+            guard rect.intersects(dirtyRect) else { return }
+            NSColor.controlAccentColor.withAlphaComponent(alpha).setFill()
             NSBezierPath(roundedRect: rect, xRadius: 1.5, yRadius: 1.5).fill()
+        }
+        if !markers.isEmpty {
+            let start = firstIndex(markers, endingAfter: visibleChars.location, range: { $0 })
+            for range in markers[start...] {
+                if range.location > visibleEnd { break }
+                drawBar(range, alpha: 0.4)
+            }
+        }
+        if !ticks.isEmpty {
+            let start = firstIndex(ticks, endingAfter: visibleChars.location, range: \.range)
+            for tick in ticks[start...] {
+                if tick.range.location > visibleEnd { break }
+                drawBar(tick.range, alpha: tick.alpha)
+            }
         }
     }
     override func updateTrackingAreas() {
