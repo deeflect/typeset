@@ -13,7 +13,7 @@ struct InlineBanner<Actions: View>: View {
     @Environment(\.theme) private var theme
 
     var body: some View {
-        HStack(spacing: 10) {
+        let description = HStack(spacing: 10) {
             Image(systemName: symbol)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(tone == .warn ? theme.warn : theme.textSecondary)
@@ -21,9 +21,20 @@ struct InlineBanner<Actions: View>: View {
             Text("\(Text(title).fontWeight(.semibold)) \(Text(message).foregroundStyle(theme.textSecondary))")
                 .font(.system(size: 13))
                 .foregroundStyle(theme.textPrimary)
-                .lineLimit(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            actions.buttonStyle(BannerButtonStyle(stroke: tone == .warn ? theme.warnButtonStroke : theme.quoteBar))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        let buttons = HStack(spacing: 10) { actions }
+            .buttonStyle(BannerButtonStyle(stroke: tone == .warn ? theme.warnButtonStroke : theme.quoteBar))
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                description.fixedSize()
+                Spacer(minLength: 0)
+                buttons
+            }
+            VStack(alignment: .trailing, spacing: 8) {
+                description.frame(maxWidth: .infinity, alignment: .leading)
+                buttons
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)

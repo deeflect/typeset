@@ -8,12 +8,13 @@ struct QuickOpenView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.theme) private var theme
     @State private var query = ""
-    @State private var scanned: [FolderIndex.Entry] = []
+    @State private var scanned: [FolderIndex.Entry]?
     @State private var selection: URL?
     @FocusState private var fieldFocused: Bool
 
     /// Live list in folder mode; otherwise a one-off scan of the file's folder.
-    private var files: [FolderIndex.Entry] { model.folder?.files ?? scanned }
+    private var files: [FolderIndex.Entry] { model.folder?.files ?? scanned ?? [] }
+    private var isLoading: Bool { model.folder?.isLoading ?? (scanned == nil) }
 
     var body: some View {
         let results = FolderIndex.rank(query, in: files)
@@ -26,14 +27,19 @@ struct QuickOpenView: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 17))
                     .focused($fieldFocused)
-                    .onSubmit { open(selection ?? results.first?.url) }
+                    .onSubmit { open(results.first { $0.url == selection }?.url ?? results.first?.url) }
                     .onKeyPress(.downArrow) { move(1, in: results) }
                     .onKeyPress(.upArrow) { move(-1, in: results) }
             }
             .padding(.horizontal, 16)
             .frame(height: 52)
             Rectangle().fill(theme.hairline).frame(height: 1)
-            if results.isEmpty {
+            if isLoading {
+                ProgressView("Searching folder…")
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity)
+                    .padding(24)
+            } else if results.isEmpty {
                 Text("No Matches")
                     .font(.system(size: 13))
                     .foregroundStyle(.tertiary)
@@ -56,13 +62,15 @@ struct QuickOpenView: View {
         }
         .frame(width: 560)
         .onExitCommand { dismiss() }
-        .onChange(of: query) { selection = FolderIndex.rank(query, in: files).first?.url }
+        .onChange(of: query) { selection = results.first?.url }
+        .onChange(of: isLoading, initial: true) { selection = results.first?.url }
         .task {
+            fieldFocused = true
             if model.folder == nil, let root = model.quickOpenRoot {
                 scanned = await Task.detached { FolderIndex.scan(root) }.value
+            } else if model.folder == nil {
+                scanned = []
             }
-            selection = FolderIndex.rank(query, in: files).first?.url
-            fieldFocused = true
         }
     }
 

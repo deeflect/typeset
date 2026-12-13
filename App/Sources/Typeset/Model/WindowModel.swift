@@ -32,6 +32,9 @@ final class WindowModel {
     let nativeReader = NativeMarkdownReadingView.Controller()
     private var snapshotGeneration = 0
     private var snapshotTask: Task<Void, Never>?
+    private var snapshotPending = false
+    private var pendingSummary: String?
+    private(set) var displayedUpdate: (date: Date, summary: String)?
     private var pendingFragment: String?
 
     /// The heading whose section currently contains the top of the viewport,
@@ -70,6 +73,7 @@ final class WindowModel {
     /// Owned here (not in `DocumentWindow`) so the ⌘E menu item can drive the
     /// same position-preserving edit-mode transition the toolbar toggle does.
     let editorHandle = SourceEditorHandle()
+    var hasTextSelection = false
     /// The editor line to scroll to when entering edit mode, consumed by the
     /// `SourceEditorView`'s `onAppear`.
     var pendingEditorScrollLine: Int?
@@ -162,6 +166,8 @@ final class WindowModel {
     func stop() {
         snapshotGeneration += 1
         snapshotTask?.cancel()
+        snapshotTask = nil
+        snapshotPending = false
         controller?.stop()
         hintClearTask?.cancel()
         liveResizeObservers.forEach { NotificationCenter.default.removeObserver($0) }
@@ -170,6 +176,7 @@ final class WindowModel {
 
     private func activate(_ url: URL, restoreScroll: Bool) {
         expanded = []
+        hasTextSelection = false
         removedBannerDismissed = false
         changedSinceViewed = []
         removedSinceViewed = 0
@@ -177,6 +184,10 @@ final class WindowModel {
         nativeReader.markChanged(blockIDs: [])
         snapshotGeneration += 1
         snapshotTask?.cancel()
+        snapshotTask = nil
+        snapshotPending = false
+        pendingSummary = nil
+        displayedUpdate = nil
         readingSnapshot = nil
         snapshotSource = nil
         outlineItems = []
@@ -201,7 +212,8 @@ final class WindowModel {
         controller.onDocumentChanged = { [weak self, weak controller] in
             guard let self, let controller else { return }
             self.outlineItems = OutlineBuilder.build(from: controller.blocks)
-            self.buildSnapshot(for: controller)
+            self.pendingSummary = controller.changeSummary
+            self.buildSnapshot(for: controller, coalesce: controller.changeSummary != nil)
         }
         self.controller = controller
         controller.start()
@@ -220,8 +232,14 @@ final class WindowModel {
         if let controller, !controller.isLoading { buildSnapshot(for: controller) }
     }
 
-    private func buildSnapshot(for controller: DocumentReloadController) {
+    private func buildSnapshot(for controller: DocumentReloadController, coalesce: Bool = false) {
         guard !controller.isParsingWrite else { return }
+        // While a live update renders, keep just the newest revision in the controller.
+        if coalesce, snapshotTask != nil {
+            snapshotPending = true
+            return
+        }
+        snapshotPending = false
         snapshotGeneration += 1
         let generation = snapshotGeneration
         snapshotTask?.cancel()
@@ -231,6 +249,9 @@ final class WindowModel {
         let theme = readingTheme
         let url = controller.url
         let expanded = expanded
+        let jump = controller.requestedBlockID
+        let pulses = controller.pulsedBlockIDs
+        let summary = pendingSummary
         snapshotTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard !Task.isCancelled else { return }
             guard let snapshot = try? NativeMarkdownDocument.buildCancellable(
@@ -238,10 +259,19 @@ final class WindowModel {
             ) else { return }
             await MainActor.run { [weak self] in
                 guard let self, self.snapshotGeneration == generation else { return }
-                if let jump = controller.takeRequestedBlockID() { self.nativeReader.queueJump(toBlock: jump) }
-                if !controller.pulsedBlockIDs.isEmpty { self.nativeReader.queuePulse(blockIDs: controller.pulsedBlockIDs) }
+                self.snapshotTask = nil
+                guard !controller.isParsingWrite else { return }
+                if let jump { self.nativeReader.queueJump(toBlock: jump) }
+                if !pulses.isEmpty { self.nativeReader.queuePulse(blockIDs: pulses) }
                 self.readingSnapshot = snapshot
                 self.snapshotSource = source
+                if let summary { self.displayedUpdate = (Date(), summary) }
+                if self.snapshotPending {
+                    self.buildSnapshot(for: controller)
+                } else {
+                    _ = controller.takeRequestedBlockID()
+                    self.pendingSummary = nil
+                }
             }
         }
     }
@@ -478,7 +508,8 @@ final class WindowModel {
             return false
         }
         do {
-            _ = try DocumentFileIO.replace(destination, text: controller.currentText, preserveBOM: controller.hasUTF8BOM)
+            _ = try DocumentFileIO.replace(destination, text: controller.failedCheckboxText ?? controller.currentText,
+                                           preserveBOM: controller.hasUTF8BOM)
             history[historyIndex] = destination
             activate(destination, restoreScroll: false)
             return true
@@ -488,12 +519,12 @@ final class WindowModel {
         }
     }
 
-    var canSaveAs: Bool { controller?.isEditing == true || controller?.needsSaveAs == true }
+    var canSaveAs: Bool { controller?.isEditing == true || controller?.needsSaveAs == true || controller?.failedCheckboxText != nil }
     var canSave: Bool {
         guard let controller, controller.conflictState != .conflictPending else { return false }
         return controller.hasUnsavedEdits
     }
-    var hasLoadedSource: Bool { controller != nil && controller?.isLoading == false && controller?.loadError == nil }
+    var hasLoadedSource: Bool { controller?.isLoading == false && (controller?.loadError == nil || controller?.isEditing == true) }
     var canFind: Bool {
         guard let controller else { return false }
         return controller.isEditing || (!controller.isLoading && readingSnapshot != nil)
@@ -547,7 +578,9 @@ final class WindowModel {
 
     func copyAsRichText(pasteboard: NSPasteboard = .general) {
         guard let controller, hasLoadedSource else { return }
-        RichTextExporter.copyLiveSource(controller.currentText, theme: readingTheme, url: controller.url, pasteboard: pasteboard)
+        if !controller.isEditing, nativeReader.copySelection(to: pasteboard) { return }
+        let selection = controller.isEditing ? editorHandle.selection()?.text : nil
+        RichTextExporter.copyLiveSource(selection ?? controller.currentText, theme: readingTheme, url: controller.url, pasteboard: pasteboard)
     }
 
     /// Edit ▸ Copy as Quote for Agent: `` `path:12-18` `` + the selection as a

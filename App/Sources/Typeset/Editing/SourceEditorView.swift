@@ -77,11 +77,10 @@ struct SourceEditorView: NSViewRepresentable {
     let colors: MarkdownSyntaxStyler.Colors
     let handle: SourceEditorHandle
 
-    // `nonisolated(unsafe)`: an immutable shared constant referenced from the
-    // nonisolated `NSTextStorageDelegate` callback (incremental styling). NSFont
-    // isn't Sendable, but this value is never mutated after init, so the
-    // cross-actor read is safe.
-    nonisolated(unsafe) static let font = NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular)
+    var scale: CGFloat = 1
+    nonisolated private var font: NSFont {
+        NSFont.monospacedSystemFont(ofSize: MarkdownSyntaxStyler.baseSize * scale, weight: .regular)
+    }
 
     func makeNSView(context: Context) -> NSScrollView {
         // Building the TextKit stack by hand (rather than
@@ -98,7 +97,7 @@ struct SourceEditorView: NSViewRepresentable {
         let textView = MeasuredTextView(frame: .zero, textContainer: textContainer)
         textView.isRichText = false
         textView.usesFindBar = true
-        textView.font = Self.font
+        textView.font = font
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
@@ -137,13 +136,14 @@ struct SourceEditorView: NSViewRepresentable {
             window.makeFirstResponder(textView)
         }
 
-        MarkdownSyntaxStyler.styleFullDocument(textStorage, baseFont: Self.font, colors: colors)
+        MarkdownSyntaxStyler.styleFullDocument(textStorage, baseFont: font, colors: colors)
         return scrollView
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let textView = scrollView.documentView as? NSTextView else { return }
         let schemeChanged = context.coordinator.parent.colorScheme != colorScheme
+        let zoomChanged = context.coordinator.parent.scale != scale
         context.coordinator.parent = self
         // Compared against the last text we exchanged with the binding, not
         // `textView.string` (which bridges a full copy on every update).
@@ -158,8 +158,12 @@ struct SourceEditorView: NSViewRepresentable {
             context.coordinator.syncedText = text
             textView.undoManager?.removeAllActions()
         }
-        if (schemeChanged || textChanged), let storage = textView.textStorage {
-            MarkdownSyntaxStyler.styleFullDocument(storage, baseFont: Self.font, colors: colors)
+        if (zoomChanged || schemeChanged || textChanged), let storage = textView.textStorage {
+            MarkdownSyntaxStyler.styleFullDocument(storage, baseFont: font, colors: colors)
+            if zoomChanged {
+                textView.typingAttributes[.font] = font
+                textView.scrollRangeToVisible(textView.selectedRange())
+            }
         }
     }
 
@@ -190,7 +194,7 @@ struct SourceEditorView: NSViewRepresentable {
             range editedRange: NSRange, changeInLength delta: Int
         ) {
             guard editedMask.contains(.editedCharacters) else { return }
-            MarkdownSyntaxStyler.styleEdited(textStorage, editedRange: editedRange, baseFont: SourceEditorView.font, colors: parent.colors)
+            MarkdownSyntaxStyler.styleEdited(textStorage, editedRange: editedRange, baseFont: parent.font, colors: parent.colors)
         }
     }
 }

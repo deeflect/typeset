@@ -91,7 +91,9 @@ struct TypesetCommands: Commands {
         // MARK: Edit — Find + Copy as Rich Text
         CommandGroup(after: .pasteboard) {
             Divider()
-            Button("Copy as Rich Text") { activeModel?.copyAsRichText() }
+            Button(activeModel?.hasTextSelection == true ? "Copy Selection as Rich Text" : "Copy Document as Rich Text") {
+                activeModel?.copyAsRichText()
+            }
                 .keyboardShortcut("c", modifiers: [.command, .shift])
                 .disabled(!(activeModel?.hasLoadedSource ?? false))
             Button("Copy as Quote for Agent") { activeModel?.copyQuoteForAgent() }

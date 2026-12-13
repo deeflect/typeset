@@ -19,6 +19,7 @@ import AppKit
 /// PLAN's "on 1MB+ files degrade gracefully" requirement. Typical files
 /// (the common case: READMEs, CLAUDE.md, specs) stay fully styled.
 enum MarkdownSyntaxStyler {
+    static let baseSize: CGFloat = 13.5
     /// Above this size (UTF-16 length), skip whole-document (re)styling and
     /// fence-state tracking. Fence tracking's whole-document line scan is
     /// the dominant cost of an incremental (per-keystroke) restyle — at
@@ -79,16 +80,11 @@ enum MarkdownSyntaxStyler {
     // MARK: - Base attributes
 
     private static func resetAttributes(_ storage: NSTextStorage, range: NSRange, baseFont: NSFont) {
-        storage.setAttributes([.font: baseFont, .foregroundColor: NSColor.textColor, .paragraphStyle: lineStyle], range: range)
-    }
-
-    /// Board 06: 22 pt lines.
-    nonisolated(unsafe) private static let lineStyle: NSParagraphStyle = {
         let style = NSMutableParagraphStyle()
-        style.minimumLineHeight = 22
-        style.maximumLineHeight = 22
-        return style
-    }()
+        style.minimumLineHeight = 22 * baseFont.pointSize / baseSize
+        style.maximumLineHeight = style.minimumLineHeight
+        storage.setAttributes([.font: baseFont, .foregroundColor: NSColor.textColor, .paragraphStyle: style], range: range)
+    }
 
     // MARK: - Fence tracking
 

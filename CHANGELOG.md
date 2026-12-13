@@ -2,6 +2,23 @@
 
 All notable changes to Typeset.md. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.1.2] - 2026-12-13
+
+Live reload keeps up with continuous edits, and you have more control over what you copy, share and save.
+
+### Fixed
+
+- Copy as Rich Text (<kbd>⇧⌘C</kbd>) copies just the selection in the reader and source editor. With nothing selected, it copies the whole document.
+- Share a Copy includes unsaved edits and leaves the original file alone.
+- If Typeset can’t read a conflicting file, your draft stays open with Retry and Save As options. Conflict warnings wrap in narrow windows.
+- If a checkbox change can’t be saved, Save As lets you keep the change in a writable copy.
+
+### Changed
+
+- The reader shows intermediate revisions while another app writes to a large file. Update notices appear when the new content is ready.
+- Source editing follows the reader’s zoom level. Code block Copy buttons are easier to see in light and dark modes.
+- Open Quickly accepts typing while it searches the folder and waits for the search to finish before showing No Matches.
+
 ## [1.1.1] - 2026-12-05
 
 Reliability and responsiveness fixes for live reload, source editing, MDX, and large documents.
@@ -52,6 +69,7 @@ First public release. Free, open source under AGPL-3.0, signed and notarized.
 - New from Clipboard opens whatever Markdown you copied.
 - No account, no analytics, no network access.
 
+[1.1.2]: https://github.com/deeflect/typeset/releases/tag/v1.1.2
 [1.1.1]: https://github.com/deeflect/typeset/releases/tag/v1.1.1
 [1.1.0]: https://github.com/deeflect/typeset/releases/tag/v1.1.0
 [1.0.1]: https://github.com/deeflect/typeset/releases/tag/v1.0.1

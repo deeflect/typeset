@@ -28,7 +28,7 @@ enum StyleBenchRunner {
             return true
         }
 
-        let font = SourceEditorView.font
+        let font = NSFont.monospacedSystemFont(ofSize: MarkdownSyntaxStyler.baseSize, weight: .regular)
         let colors = MarkdownSyntaxStyler.Colors(
             heading: .labelColor, link: .linkColor, code: .systemBlue,
             codeBackground: .systemBlue.withAlphaComponent(0.1), dim: .tertiaryLabelColor)

@@ -59,7 +59,7 @@ final class FileWatcher: @unchecked Sendable {
 
     private static let log = Logger(subsystem: "com.deeflect.typeset", category: "FileWatcher")
 
-    init(url: URL, debounceInterval: TimeInterval = 0.08, removedGracePeriod: TimeInterval = 3.0) {
+    init(url: URL, debounceInterval: TimeInterval = 0.016, removedGracePeriod: TimeInterval = 3.0) {
         self.path = url
         self.debounceInterval = debounceInterval
         self.removedGracePeriod = removedGracePeriod
@@ -209,11 +209,13 @@ final class FileWatcher: @unchecked Sendable {
     }
 
     private func scheduleDebouncedReload() {
-        debounceTimer?.cancel()
+        // Coalesce a frame of events without postponing the read indefinitely during streaming writes.
+        guard debounceTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + debounceInterval)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
+            self.debounceTimer = nil
             self.lastIdentity = self.identity()
             if let expected = self.expectedContents {
                 self.expectedContents = nil

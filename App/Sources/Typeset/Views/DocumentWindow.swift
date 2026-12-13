@@ -2,6 +2,28 @@ import AppKit
 import TypesetCore
 import TypesetRendering
 import SwiftUI
+import UniformTypeIdentifiers
+
+struct MarkdownDraft: Transferable {
+    let filename: String
+    private let text: String
+    private let hasBOM: Bool
+
+    @MainActor init(_ controller: DocumentReloadController) {
+        filename = controller.url.lastPathComponent
+        text = controller.currentText
+        hasBOM = controller.hasUTF8BOM
+    }
+
+    private var data: Data {
+        (hasBOM ? Data([0xEF, 0xBB, 0xBF]) : Data()) + Data(text.utf8)
+    }
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .utf8PlainText) { $0.data }
+            .suggestedFileName { $0.filename }
+    }
+}
 
 /// The reading window. Owns one `WindowModel` (history, outline, ⌘F session,
 /// scroll memory) which in turn holds the `DocumentReloadController` for
@@ -92,15 +114,25 @@ struct DocumentWindow: View {
                     removal: .opacity.animation(Theme.Motion.stateExit)))
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSTextView.didChangeSelectionNotification)) { event in
+            guard let view = event.object as? NSTextView, !view.isFieldEditor,
+                  let window = model.window, view.window === window else { return }
+            model.hasTextSelection = view.selectedRange().length > 0
+        }
+        .onChange(of: model.controller?.isEditing) { model.hasTextSelection = false }
         .onChange(of: model.noticeID) { signalCopied(model.notice, hold: 2) }
-        .onChange(of: model.controller?.changeSummaryID) {
-            guard let summary = model.controller?.changeSummary, !summary.isEmpty else { return }
-            signalCopied("Updated \u{00B7} " + summary, hold: 3, isUpdate: true)
+        .onChange(of: model.displayedUpdate?.date) {
+            guard let summary = model.displayedUpdate?.summary else {
+                if toastIsUpdate { copied = nil }
+                return
+            }
+            signalCopied(summary.isEmpty ? "Updated" : "Updated · " + summary, hold: 3, isUpdate: true)
         }
         .animation(reduceMotion ? nil : Theme.Motion.state, value: textScale)
-        .task(id: model.controller?.lastExternalChange) {
-            freshUpdate = model.controller?.lastExternalChange != nil
+        .task(id: model.displayedUpdate?.date) {
+            freshUpdate = model.displayedUpdate != nil
             try? await Task.sleep(for: .seconds(60))
+            guard !Task.isCancelled else { return }
             freshUpdate = false
         }
         .background { WindowAccessor {
@@ -141,7 +173,7 @@ struct DocumentWindow: View {
         if controller.isLoading {
             ProgressView("Opening document…")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if let loadError = controller.loadError {
+        } else if let loadError = controller.loadError, !controller.isEditing {
             errorView(loadError)
         } else if controller.blocks.isEmpty, !controller.isEditing {
             EmptyDocumentView()
@@ -152,7 +184,8 @@ struct DocumentWindow: View {
                         text: editedTextBinding(controller),
                         colorScheme: colorScheme,
                         colors: syntaxColors,
-                        handle: model.editorHandle
+                        handle: model.editorHandle,
+                        scale: theme.scale
                     )
                     .onAppear {
                         if let line = model.pendingEditorScrollLine {
@@ -193,9 +226,16 @@ struct DocumentWindow: View {
     @ViewBuilder
     private func banners(_ controller: DocumentReloadController) -> some View {
         Group {
-            if controller.conflictState == .conflictPending {
+            if controller.isEditing, let error = controller.loadError {
                 InlineBanner(tone: .warn, symbol: "exclamationmark.triangle.fill",
-                             title: "\(fileName) changed on disk", message: "Your edits aren\u{2019}t saved") {
+                             title: controller.hasUnsavedEdits ? "Your edits aren’t saved." : "Showing the last readable version.",
+                             message: error) {
+                    Button("Retry") { controller.reloadFromDisk() }
+                    Button("Save As…") { model.saveAsWithPanel() }
+                }
+            } else if controller.conflictState == .conflictPending {
+                InlineBanner(tone: .warn, symbol: "exclamationmark.triangle.fill",
+                             title: "Your edits aren’t saved.", message: "\(fileName) changed on disk.") {
                     Button("Keep Mine") { controller.resolveConflictKeepMine() }
                     Button("Take Theirs") { controller.resolveConflictTakeTheirs() }
                 }
@@ -270,9 +310,18 @@ struct DocumentWindow: View {
                 .toggleStyle(.button)
                 .disabled(controller.isLoading || controller.loadError != nil)
                 .help(controller.isEditing ? "Done Editing (\u{2318}E)" : "Edit Source (\u{2318}E)")
-                .accessibilityLabel("Edit Source")
-                ShareLink(item: controller.url) { Image(systemName: "square.and.arrow.up") }
-                    .help("Share")
+                .accessibilityLabel(controller.isEditing ? "Done Editing" : "Edit Source")
+                if controller.hasUnsavedEdits {
+                    let draft = MarkdownDraft(controller)
+                    ShareLink(item: draft, preview: SharePreview(draft.filename)) {
+                        Label("Share a Copy", systemImage: "square.and.arrow.up")
+                    }
+                    .help("Share a copy including unsaved edits")
+                } else {
+                    ShareLink(item: controller.url) { Label("Share", systemImage: "square.and.arrow.up") }
+                        .help("Share")
+                        .disabled(controller.isLoading || controller.loadError != nil || controller.isFileRemoved)
+                }
             }
         }
     }

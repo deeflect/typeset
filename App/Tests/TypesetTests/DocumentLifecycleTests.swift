@@ -1,6 +1,8 @@
 import AppKit
 import Darwin
 import TypesetCore
+import TypesetRendering
+import UniformTypeIdentifiers
 import PDFKit
 import SwiftUI
 import XCTest
@@ -96,6 +98,65 @@ final class DocumentLifecycleTests: XCTestCase {
         controller.stop()
     }
 
+    func testUnreadableConflictKeepsDraftUntilSuccessfulTakeTheirs() async throws {
+        let url = try file()
+        let controller = await loaded(url)
+        defer { controller.stop() }
+        _ = controller.enterEditMode()
+        controller.noteEditedTextChanged("# Draft\n")
+        try Data("# External\n".utf8).write(to: url, options: .atomic)
+        XCTAssertFalse(controller.save())
+        let draft = MarkdownDraft(controller)
+        XCTAssertEqual(draft.filename, url.lastPathComponent)
+        let provider = NSItemProvider()
+        provider.register(draft)
+        let shared = expectation(description: "share service receives draft")
+        provider.loadDataRepresentation(forTypeIdentifier: UTType.utf8PlainText.identifier) { data, error in
+            XCTAssertNil(error)
+            XCTAssertEqual(data, Data("# Draft\n".utf8))
+            shared.fulfill()
+        }
+        await fulfillment(of: [shared], timeout: 3)
+        XCTAssertEqual(try Data(contentsOf: url), Data("# External\n".utf8))
+        try Data([0xff]).write(to: url, options: .atomic)
+        controller.resolveConflictTakeTheirs()
+        for _ in 0..<200 where controller.loadError == nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNotNil(controller.loadError)
+        XCTAssertTrue(controller.hasUnsavedEdits)
+        XCTAssertFalse(controller.prepareToLeave())
+        XCTAssertEqual(controller.conflictState, .conflictPending)
+        XCTAssertEqual(controller.currentText, "# Draft\n")
+        try Data("# Recovered\n".utf8).write(to: url, options: .atomic)
+        controller.reloadFromDisk()
+        for _ in 0..<200 where controller.loadError != nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(controller.loadError)
+        XCTAssertEqual(controller.conflictState, .conflictPending)
+        controller.resolveConflictTakeTheirs()
+        for _ in 0..<200 where controller.hasUnsavedEdits { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(controller.currentText, "# Recovered\n")
+        XCTAssertFalse(controller.hasUnsavedEdits)
+    }
+
+    func testTakeTheirsDoesNotDiscardTypingDuringRead() async throws {
+        let url = try file()
+        let controller = await loaded(url)
+        defer { controller.stop() }
+        _ = controller.enterEditMode()
+        controller.noteEditedTextChanged("Draft")
+        try Data("Changed".utf8).write(to: url, options: .atomic)
+        XCTAssertFalse(controller.save())
+        let ready = expectation(description: "take theirs finished reading")
+        controller.onReloadReady = {
+            controller.onReloadReady = nil
+            controller.noteEditedTextChanged("More typing")
+            ready.fulfill()
+        }
+        controller.resolveConflictTakeTheirs()
+        await fulfillment(of: [ready], timeout: 3)
+        XCTAssertEqual(controller.currentText, "More typing")
+        XCTAssertEqual(controller.conflictState, .conflictPending)
+    }
+
     func testKeepMineApprovalOnlyCoversTheChosenDiskVersion() async throws {
         let url = try file()
         let controller = await loaded(url)
@@ -133,6 +194,29 @@ final class DocumentLifecycleTests: XCTestCase {
         controller.toggleCheckbox(blockStartLine: 0, itemLineOffset: 0, checked: true)
         XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "- [ ] Task\nExternal\n")
         controller.stop()
+    }
+
+    func testReadOnlyCheckboxOffersSaveAsWithTheChange() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let url = folder.appendingPathComponent("Tasks.md")
+        try Data("- [ ] Task\n".utf8).write(to: url)
+        let destination = try file()
+        let model = WindowModel()
+        defer { model.stop() }
+        model.load(initial: url)
+        for _ in 0..<200 where model.readingSnapshot == nil { try await Task.sleep(for: .milliseconds(10)) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        model.toggleCheckbox(blockStartLine: 0, itemLineOffset: 0, checked: true)
+        XCTAssertNotNil(model.controller?.saveError)
+        XCTAssertTrue(model.canSaveAs)
+        XCTAssertTrue(model.saveAs(to: destination))
+        XCTAssertEqual(try String(contentsOf: destination, encoding: .utf8), "- [x] Task\n")
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "- [ ] Task\n")
     }
 
     func testUTF8BOMSurvivesSaveAndCheckbox() async throws {
@@ -270,6 +354,33 @@ final class DocumentLifecycleTests: XCTestCase {
         let expected = MarkdownParser.parseDocumentResult(source).blocks
         XCTAssertEqual(controller.blocks.map(\.id), expected.map(\.id))
         XCTAssertEqual(controller.takeRequestedBlockID(), try XCTUnwrap(expected.last).id)
+    }
+
+    func testContinuousWritesPublishProgressThenTheLastRevision() async throws {
+        let body = String(repeating: "A paragraph with **bold** and *italic* text.\n\n", count: 1200)
+        let url = try file(body)
+        let model = WindowModel()
+        defer { model.stop() }
+        model.load(initial: url)
+        for _ in 0..<500 where model.readingSnapshot == nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNotNil(model.readingSnapshot)
+        let controller = try XCTUnwrap(model.controller)
+        controller.onReloadApplied = { [weak model, weak controller] _ in
+            XCTAssertNil(model?.displayedUpdate)
+            controller?.onReloadApplied = nil
+        }
+        for i in 0..<100 {
+            try Data((body + "Revision \(i)\n").utf8).write(to: url, options: .atomic)
+            try await Task.sleep(for: .milliseconds(25))
+            if model.displayedUpdate != nil { break }
+        }
+        XCTAssertNotNil(model.displayedUpdate)
+        XCTAssertTrue(model.readingSnapshot?.attributedString.string.contains("Revision ") == true)
+        try Data((body + "Final revision\n").utf8).write(to: url, options: .atomic)
+        for _ in 0..<500 where model.readingSnapshot?.attributedString.string.suffix(20).contains("Final revision") != true {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(model.readingSnapshot?.attributedString.string.contains("Final revision") == true)
     }
 
     func testRapidReloadsClearAllPulses() async throws {
@@ -571,6 +682,15 @@ final class DocumentLifecycleTests: XCTestCase {
         }
         XCTAssertEqual(storage.attribute(.backgroundColor, at: 2, effectiveRange: nil) as? NSColor, .black)
         XCTAssertEqual(editor.string, "x`one`")
+        editor.setSelectedRange(NSRange(location: 2, length: 2))
+        hosting.rootView = SourceEditorView(text: binding, colorScheme: .dark, colors: darkColors, handle: handle, scale: 1.5)
+        for _ in 0..<100 where (storage.attribute(.font, at: 2, effectiveRange: nil) as? NSFont)?.pointSize != 20.25 {
+            hosting.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual((storage.attribute(.font, at: 2, effectiveRange: nil) as? NSFont)?.pointSize, 20.25)
+        XCTAssertEqual((storage.attribute(.paragraphStyle, at: 2, effectiveRange: nil) as? NSParagraphStyle)?.minimumLineHeight, 33)
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 2, length: 2))
         XCTAssertTrue(editor.undoManager?.canUndo == true)
         hosting.rootView = SourceEditorView(text: .constant("# Two\n"), colorScheme: .light, colors: colors, handle: handle)
         for _ in 0..<100 where editor.string != "# Two\n" {
@@ -640,6 +760,46 @@ final class DocumentLifecycleTests: XCTestCase {
         XCTAssertFalse(window.delegate === original)
         XCTAssertFalse(window.delegate?.windowShouldClose?(window) ?? true)
         window.delegate = nil
+    }
+
+    func testRichCopyLimitsBothFormatsToReaderAndEditorSelection() async throws {
+        let model = WindowModel()
+        defer { model.stop() }
+        model.load(initial: try file("**Selected**\n\nPrivate appendix\n"))
+        for _ in 0..<200 where model.readingSnapshot == nil { try await Task.sleep(for: .milliseconds(10)) }
+        let snapshot = try XCTUnwrap(model.readingSnapshot)
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        func textView(in view: NSView) -> NSTextView? {
+            if let text = view as? NSTextView { return text }
+            return view.subviews.lazy.compactMap(textView).first
+        }
+        for editing in [false, true] {
+            if editing {
+                model.toggleEditMode()
+                let c = NSColor.labelColor
+                let colors = MarkdownSyntaxStyler.Colors(heading: c, link: c, code: c, codeBackground: c, dim: c)
+                window.contentView = NSHostingView(rootView: SourceEditorView(
+                    text: .constant(try XCTUnwrap(model.controller).currentText), colorScheme: .light,
+                    colors: colors, handle: model.editorHandle))
+            } else {
+                window.contentView = NSHostingView(rootView: NativeMarkdownReadingView(
+                    document: snapshot, theme: model.readingTheme, controller: model.nativeReader))
+            }
+            let host = try XCTUnwrap(window.contentView)
+            host.layoutSubtreeIfNeeded()
+            let view = try XCTUnwrap(textView(in: host))
+            let selected = editing ? "**Selected**" : "Selected"
+            view.setSelectedRange((view.string as NSString).range(of: selected))
+            model.copyAsRichText(pasteboard: pasteboard)
+            XCTAssertEqual(pasteboard.string(forType: .string), selected)
+            for _ in 0..<200 where pasteboard.data(forType: .rtf) == nil { try await Task.sleep(for: .milliseconds(10)) }
+            let data = try XCTUnwrap(pasteboard.data(forType: .rtf))
+            let rich = try XCTUnwrap(NSAttributedString(rtf: data, documentAttributes: nil))
+            XCTAssertEqual(rich.string.trimmingCharacters(in: .whitespacesAndNewlines), "Selected")
+        }
     }
 
     func testRichCopyUsesLiveSourceWhileSnapshotRebuilds() async throws {

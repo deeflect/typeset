@@ -25,6 +25,17 @@ final class FolderIndexTests: XCTestCase {
         XCTAssertEqual(FolderIndex.entryFile(in: FolderIndex.scan(root))?.relativePath, "README.md")
     }
 
+    @MainActor func testInitialScanDistinguishesLoadingFromAnEmptyFolder() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let index = FolderIndex(root: root)
+        XCTAssertTrue(index.isLoading)
+        for _ in 0..<200 where index.isLoading { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(index.isLoading)
+        XCTAssertTrue(index.files.isEmpty)
+    }
+
     func testRankPutsFilenameMatchesFirstAndKeepsRecencyOnTies() {
         // Input order = most recent first.
         let files = [entry("plans/claude-notes.md"), entry("x/plan.md"), entry("CLAUDE.md"), entry("other.md")]

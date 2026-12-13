@@ -107,15 +107,14 @@ final class TypesetTextBlock: NSTextBlock {
         }
     }
 
-    /// Rest: tertiary doc.on.doc + "Copy". Hover: fill + secondary. Copied: accent checkmark + "Copied", no fill.
     private func drawCopy(in slot: NSRect) {
         if copyState == .hover {
             NSColor.labelColor.withAlphaComponent(0.07).setFill()
             NSBezierPath(roundedRect: slot, xRadius: 5 * scale, yRadius: 5 * scale).fill()
         }
         let tint: NSColor = switch copyState {
-        case .idle: .tertiaryLabelColor
-        case .hover: .secondaryLabelColor
+        case .idle: .labelColor.withAlphaComponent(0.68)
+        case .hover: .labelColor
         case .copied: .controlAccentColor
         }
         let label = (copyState == .copied ? "Copied" : "Copy") as NSString

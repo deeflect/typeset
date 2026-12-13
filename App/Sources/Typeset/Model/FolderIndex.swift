@@ -23,6 +23,7 @@ final class FolderIndex {
 
     let root: URL
     private(set) var files: [Entry] = []
+    private(set) var isLoading = true
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var rescanTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var stream: FSEventStreamRef?
@@ -54,6 +55,7 @@ final class FolderIndex {
             await MainActor.run { [weak self] in
                 guard let self, self.generation == generation else { return }
                 self.files = files
+                self.isLoading = false
             }
         }
     }

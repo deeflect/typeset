@@ -172,6 +172,10 @@ public struct NativeMarkdownReadingView: NSViewRepresentable {
             changedBlockIDs = blockIDs
             coordinator?.updateMarkers()
         }
+        public func copySelection(to pasteboard: NSPasteboard) -> Bool {
+            view?.copySelection(to: pasteboard) ?? false
+        }
+
         /// The reader's selection as plain text (task boxes/images spelled
         /// out, like Copy) plus the ids of the blocks it touches, in order.
         public func selection() -> (text: String, blockIDs: [String])? {
@@ -1003,10 +1007,13 @@ private final class ReadingTextView: NSTextView {
         if let contextCodeIndex { copyCode(at: contextCodeIndex) }
     }
     override func copy(_ sender: Any?) {
+        _ = copySelection(to: .general)
+    }
+
+    func copySelection(to pasteboard: NSPasteboard) -> Bool {
         let selected = selectedRange()
-        guard selected.length > 0, let textStorage else { return }
+        guard selected.length > 0, let textStorage else { return false }
         let rich = textStorage.attributedSubstring(from: selected)
-        let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(plainText(in: selected), forType: .string)
         if let data = try? rich.data(from: NSRange(location: 0, length: rich.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]) {
@@ -1016,6 +1023,7 @@ private final class ReadingTextView: NSTextView {
            let data = try? rich.data(from: NSRange(location: 0, length: rich.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.rtfd]) {
             pasteboard.setData(data, forType: .rtfd)
         }
+        return true
     }
     /// Selected text with drawn stand-ins spelled out, shared by Copy and Copy as Quote.
     func plainText(in selected: NSRange) -> String {
